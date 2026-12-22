@@ -162,6 +162,8 @@ with st.sidebar:
         "🖊️ 사용 모델을 선택하세요",
         (
             "Claude 4.6 Sonnet",
+            "Claude 5.6 Opus",
+            "Claude 5.6 Sonnet",
             "Claude 5.5 Opus",
             "Claude 5.5 Sonnet",
             "Claude 5.0 Sonnet",
