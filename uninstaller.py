@@ -792,6 +792,108 @@ def _agentcore_gateway_name() -> str:
     return project_name[:48]
 
 
+def delete_tavily_connection(cfg: Dict):
+    """Delete the tavily-connection target and its credential provider.
+
+    The account default gateway (`<account>-default-v1`) and the shared
+    Secrets Manager secret `tavilyapikey` are retained.
+    """
+    logger.info("  Deleting Tavily connection")
+    gateway_id = cfg.get("connections_gateway_id") or ""
+    gateway_name = cfg.get("connections_gateway_name") or f"{account_id}-default-v1"
+    target_name = cfg.get("tavily_connection_name") or "tavily-connection"
+    target_id = cfg.get("tavily_connection_target_id") or ""
+
+    try:
+        if not gateway_id:
+            next_token = None
+            while True:
+                kwargs = {}
+                if next_token:
+                    kwargs["nextToken"] = next_token
+                resp = agentcore_control_client.list_gateways(**kwargs)
+                for item in resp.get("items") or []:
+                    if item.get("name") == gateway_name:
+                        gateway_id = item["gatewayId"]
+                        break
+                if gateway_id:
+                    break
+                next_token = resp.get("nextToken")
+                if not next_token:
+                    break
+
+        if gateway_id:
+            if not target_id:
+                targets = agentcore_control_client.list_gateway_targets(
+                    gatewayIdentifier=gateway_id
+                ).get("items") or []
+                for target in targets:
+                    if target.get("name") == target_name:
+                        target_id = target.get("targetId") or ""
+                        break
+            if target_id:
+                try:
+                    agentcore_control_client.delete_gateway_target(
+                        gatewayIdentifier=gateway_id,
+                        targetId=target_id,
+                    )
+                    deadline = time.time() + 180
+                    while time.time() < deadline:
+                        try:
+                            agentcore_control_client.get_gateway_target(
+                                gatewayIdentifier=gateway_id,
+                                targetId=target_id,
+                            )
+                            time.sleep(4)
+                        except ClientError as wait_error:
+                            if wait_error.response["Error"]["Code"] == "ResourceNotFoundException":
+                                break
+                            raise
+                    logger.info(f"  ✓ Deleted gateway target: {target_name}")
+                except ClientError as e:
+                    if e.response["Error"]["Code"] != "ResourceNotFoundException":
+                        logger.warning(f"  Could not delete Tavily target: {e}")
+            else:
+                logger.info(f"  No gateway target named {target_name}")
+        else:
+            logger.info(f"  No Connections default gateway named {gateway_name}")
+    except ClientError as e:
+        logger.warning(f"  Could not delete Tavily connection target: {e}")
+
+    provider_name = "tavily-connection"
+    try:
+        agentcore_control_client.delete_api_key_credential_provider(name=provider_name)
+        logger.info(f"  ✓ Deleted API key credential provider: {provider_name}")
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ResourceNotFoundException":
+            logger.warning(f"  Could not delete credential provider {provider_name}: {e}")
+        else:
+            logger.info(f"  Credential provider not found: {provider_name}")
+
+    default_gateway_name = f"{account_id}-default-v1"
+    installer_gateway_name = f"{project_name}-connections"[:48]
+    # The account default gateway is shared with console Connections.
+    # Delete only the gateway this installer creates.
+    if gateway_id and gateway_name == installer_gateway_name:
+        try:
+            agentcore_control_client.delete_gateway(gatewayIdentifier=gateway_id)
+            logger.info(f"  ✓ Deleted Connections gateway: {gateway_name}")
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "ResourceNotFoundException":
+                logger.warning(f"  Could not delete Connections gateway: {e}")
+    elif gateway_name == default_gateway_name:
+        logger.info(f"  Retained Connections default gateway: {default_gateway_name}")
+
+    # Only delete the role this installer creates. A console-created default
+    # gateway role is left in place with the other account Connections.
+    role_name = f"role-agentcore-connections-for-{project_name}-{region}"
+    if len(role_name) > 64:
+        role_name = f"role-ac-conn-{project_name[:16]}-{region}"[:64]
+    delete_iam_role(role_name)
+    delete_iam_role(f"role-agentcore-connections-default-{region}")  # earlier name
+    logger.info("✓ Tavily connection cleanup done")
+
+
 def delete_agentcore_gateway(cfg: Dict):
     """Delete the shared project AgentCore Gateway and its targets."""
     logger.info("  Deleting project AgentCore Gateway")
@@ -1164,6 +1266,14 @@ INSTALLER_CONFIG_KEYS = [
     "agentcore_gateway_arn",
     "agentcore_gateway_id",
     "agentcore_gateway_role",
+    "connections_gateway_arn",
+    "connections_gateway_id",
+    "connections_gateway_role",
+    "connections_gateway_name",
+    "tavily_connection_name",
+    "tavily_connection_target_id",
+    "tavily_credential_provider_arn",
+    "tavily_secret_arn",
     "vector_bucket_name",
     "vector_bucket_arn",
     "vector_index_name",
@@ -1267,6 +1377,7 @@ def main():
         delete_s3_files_session_storage(cfg)
         delete_vpc(cfg)
 
+        delete_tavily_connection(cfg)
         delete_agentcore_gateway(cfg)
         delete_artifact_share_mcp_runtime(cfg)
         delete_knowledge_base_mcp_runtime(cfg)

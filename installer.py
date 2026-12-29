@@ -3,8 +3,8 @@
 AWS Infrastructure Installer using boto3
 This script provisions AgentCore Harness (S3, skills, VPC, S3 Files mount,
 CloudFront, IAM roles, S3 Vectors Knowledge Base, KB + artifact-share
-MCP Runtimes behind a shared AgentCore Gateway, CreateHarness) for local
-development.
+MCP Runtimes behind a shared AgentCore Gateway, Tavily connection on the
+account default gateway, CreateHarness) for local development.
 """
 
 import base64
@@ -60,10 +60,18 @@ ec2_client = boto3.client("ec2", region_name=region)
 s3files_client = boto3.client("s3files", region_name=region)
 s3vectors_client = boto3.client("s3vectors", region_name=region)
 cloudfront_client = boto3.client("cloudfront", region_name=region)
+secretsmanager_client = boto3.client("secretsmanager", region_name=region)
 agentcore_control_client = boto3.client(
     "bedrock-agentcore-control",
     region_name=region,
 )
+
+# Connections (preview): default gateway + Tavily connector target.
+TAVILY_CONNECTION_NAME = "tavily-connection"
+TAVILY_CONNECTOR_ID = "tavily"
+TAVILY_SECRET_NAME = "tavilyapikey"
+TAVILY_SECRET_JSON_KEY = "tavily_api_key"
+TAVILY_CREDENTIAL_PROVIDER_NAME = "tavily-connection"
 
 WORKING_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(WORKING_DIR, "application", "config.json")
@@ -136,14 +144,20 @@ def harness_name_for_api(name: str) -> str:
 
 
 def get_max_output_tokens(model_id: str = "") -> int:
-    """Return max output tokens (`max_tokens` cap) per Amazon Bedrock Anthropic Claude model cards."""
-    mid = model_id.lower()
-    if "claude-opus-4-7" in mid or "claude-opus-4-6" in mid:
+    """Return max output tokens matching agentic-work runtime caps."""
+    mid = (model_id or "").lower()
+    if "fable" in mid:
+        return 128000
+    if "claude-sonnet-5" in mid or "claude-5-sonnet" in mid:
+        return 128000
+    if "claude-opus-5" in mid or "claude-5-opus" in mid:
+        return 128000
+    if "claude-opus-4-6" in mid or "claude-opus-4-7" in mid:
         return 128000
     if "claude-opus-4-5" in mid:
         return 64000
     if "claude-opus-4" in mid or "claude-4-opus" in mid:
-        return 128000
+        return 32000
     if "claude-sonnet-4" in mid or "claude-4-sonnet" in mid or "claude-haiku-4" in mid:
         return 64000
     return 8192
@@ -244,7 +258,7 @@ def load_config(config_path: str) -> Dict:
     global project_name, region, account_id
     global vector_index_name, vector_bucket_name
     global agentcore_control_client, s3_client, cloudfront_client, ec2_client
-    global s3files_client, s3vectors_client
+    global s3files_client, s3vectors_client, secretsmanager_client
 
     try:
         with open(config_path, "r", encoding="utf-8") as f:
@@ -285,6 +299,7 @@ def load_config(config_path: str) -> Dict:
     s3files_client = boto3.client("s3files", region_name=region)
     s3vectors_client = boto3.client("s3vectors", region_name=region)
     cloudfront_client = boto3.client("cloudfront", region_name=region)
+    secretsmanager_client = boto3.client("secretsmanager", region_name=region)
     return config
 
 
@@ -2404,10 +2419,404 @@ def create_cloudfront_distribution(s3_bucket_name: str) -> Dict[str, str]:
     return {"id": distribution_id, "domain": distribution_domain}
 
 
+def _default_connections_gateway_name() -> str:
+    """Account default gateway used by AgentCore Connections.
+
+    CreateGateway rejects this name. AgentCore creates the gateway when the
+    console creates the first connection on the default gateway.
+    """
+    return f"{account_id}-default-v1"
+
+
+def _project_connections_gateway_name() -> str:
+    """Gateway this installer can create for the same connector-target shape."""
+    name = f"{project_name}-connections"
+    return name[:48]
+
+
+def _connections_gateway_role_name() -> str:
+    role_name = f"role-agentcore-connections-for-{project_name}-{region}"
+    if len(role_name) > 64:
+        role_name = f"role-ac-conn-{project_name[:16]}-{region}"[:64]
+    return role_name
+
+
+def _find_gateway_by_name(gateway_name: str) -> Optional[Dict]:
+    next_token = None
+    while True:
+        kwargs = {}
+        if next_token:
+            kwargs["nextToken"] = next_token
+        resp = agentcore_control_client.list_gateways(**kwargs)
+        for item in resp.get("items") or []:
+            if item.get("name") == gateway_name:
+                return item
+        next_token = resp.get("nextToken")
+        if not next_token:
+            return None
+
+
+def _tavily_secret_arn() -> str:
+    """Return the Secrets Manager ARN for the shared Tavily API key."""
+    try:
+        described = secretsmanager_client.describe_secret(SecretId=TAVILY_SECRET_NAME)
+    except ClientError as e:
+        raise RuntimeError(
+            f"Tavily secret '{TAVILY_SECRET_NAME}' was not found in {region}: {e}"
+        ) from e
+    secret_arn = described.get("ARN") or ""
+    if not secret_arn:
+        raise RuntimeError(f"Tavily secret '{TAVILY_SECRET_NAME}' has no ARN")
+    return secret_arn
+
+
+def _attach_connections_gateway_api_key_policy(
+    role_name: str,
+    secret_arn: str,
+    provider_arn: str,
+    gateway_name: str,
+) -> None:
+    """Allow the gateway role to read the Tavily API key from Identity."""
+    gateway_name_lower = gateway_name.lower()
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "GetWorkloadAccessToken",
+                "Effect": "Allow",
+                "Action": ["bedrock-agentcore:GetWorkloadAccessToken"],
+                "Resource": [
+                    (
+                        f"arn:aws:bedrock-agentcore:{region}:{account_id}:"
+                        "workload-identity-directory/default"
+                    ),
+                    (
+                        f"arn:aws:bedrock-agentcore:{region}:{account_id}:"
+                        "workload-identity-directory/default/workload-identity/"
+                        f"{gateway_name_lower}-*"
+                    ),
+                ],
+            },
+            {
+                "Sid": "GetResourceApiKey",
+                "Effect": "Allow",
+                "Action": ["bedrock-agentcore:GetResourceApiKey"],
+                "Resource": [
+                    (
+                        f"arn:aws:bedrock-agentcore:{region}:{account_id}:"
+                        "workload-identity-directory/default"
+                    ),
+                    (
+                        f"arn:aws:bedrock-agentcore:{region}:{account_id}:"
+                        "workload-identity-directory/default/workload-identity/"
+                        f"{gateway_name_lower}-*"
+                    ),
+                    (
+                        f"arn:aws:bedrock-agentcore:{region}:{account_id}:"
+                        "token-vault/default"
+                    ),
+                    provider_arn,
+                ],
+            },
+            {
+                "Sid": "GetTavilySecretValue",
+                "Effect": "Allow",
+                "Action": ["secretsmanager:GetSecretValue"],
+                "Resource": [secret_arn],
+            },
+            {
+                "Sid": "GatewayLogs",
+                "Effect": "Allow",
+                "Action": [
+                    "logs:CreateLogGroup",
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents",
+                    "logs:DescribeLogGroups",
+                    "logs:DescribeLogStreams",
+                ],
+                "Resource": [
+                    f"arn:aws:logs:{region}:{account_id}:log-group:/aws/bedrock-agentcore/*",
+                ],
+            },
+        ],
+    }
+    attach_inline_policy(
+        role_name,
+        "agentcore-connections-default-gateway",
+        policy,
+    )
+
+
+def create_connections_gateway_role(
+    secret_arn: str,
+    provider_arn: str,
+    gateway_name: str,
+) -> str:
+    """IAM role for the installer-managed Connections gateway."""
+    role_name = _connections_gateway_role_name()
+    assume_role_policy = {
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "AllowAgentCoreGatewayAssume",
+                "Effect": "Allow",
+                "Principal": {"Service": "bedrock-agentcore.amazonaws.com"},
+                "Action": "sts:AssumeRole",
+                "Condition": {
+                    "StringEquals": {"aws:SourceAccount": account_id},
+                    "ArnLike": {
+                        "aws:SourceArn": (
+                            f"arn:aws:bedrock-agentcore:{region}:{account_id}:"
+                            f"gateway/{gateway_name}-*"
+                        )
+                    },
+                },
+            }
+        ],
+    }
+    role_arn, _ = create_iam_role(
+        role_name,
+        assume_role_policy,
+        description="Service role for the AgentCore Connections gateway",
+    )
+    _attach_connections_gateway_api_key_policy(
+        role_name, secret_arn, provider_arn, gateway_name
+    )
+    return role_arn
+
+
+def ensure_connections_gateway(role_arn: str, gateway_name: str) -> Dict[str, str]:
+    """Create or reuse the gateway that hosts tavily-connection."""
+    existing = _find_gateway_by_name(gateway_name)
+    if existing:
+        gateway_id = existing["gatewayId"]
+        logger.warning(
+            f"  Connections gateway already exists: {gateway_name} ({gateway_id})"
+        )
+    else:
+        logger.info(f"  Creating Connections gateway: {gateway_name}")
+        time.sleep(12)
+        created = agentcore_control_client.create_gateway(
+            name=gateway_name,
+            description="Gateway for AgentCore Connections (tavily-connection)",
+            roleArn=role_arn,
+            protocolType="MCP",
+            authorizerType="AWS_IAM",
+            tags={"Project": project_name, "Component": "agentcore-connections"},
+        )
+        gateway_id = created["gatewayId"]
+        logger.info(f"  ✓ Connections gateway created: {gateway_id}")
+
+    gateway = _wait_gateway_ready(gateway_id)
+    gateway_arn = gateway.get("gatewayArn") or (
+        f"arn:aws:bedrock-agentcore:{region}:{account_id}:gateway/{gateway_id}"
+    )
+    gateway_role_arn = gateway.get("roleArn") or role_arn
+    logger.info(f"✓ Connections gateway ready: {gateway_arn}")
+    return {
+        "connections_gateway_arn": gateway_arn,
+        "connections_gateway_id": gateway_id,
+        "connections_gateway_role": gateway_role_arn,
+        "connections_gateway_name": gateway_name,
+    }
+
+
+def ensure_tavily_credential_provider(secret_arn: str) -> str:
+    """Point an AgentCore Identity API key provider at the Tavily secret."""
+    kwargs = {
+        "name": TAVILY_CREDENTIAL_PROVIDER_NAME,
+        "apiKeySecretSource": "EXTERNAL",
+        "apiKeySecretConfig": {
+            "secretId": secret_arn,
+            "jsonKey": TAVILY_SECRET_JSON_KEY,
+        },
+    }
+    try:
+        created = agentcore_control_client.create_api_key_credential_provider(
+            **kwargs,
+            tags={"Project": project_name, "Component": "tavily-connection"},
+        )
+        provider_arn = created["credentialProviderArn"]
+        logger.info(f"  ✓ Created API key credential provider: {provider_arn}")
+        return provider_arn
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code not in {"ConflictException", "ValidationException"} and (
+            "already exists" not in str(e).lower()
+        ):
+            # Some SDKs surface duplicates as ConflictException only.
+            existing = None
+            try:
+                existing = agentcore_control_client.get_api_key_credential_provider(
+                    name=TAVILY_CREDENTIAL_PROVIDER_NAME
+                )
+            except ClientError:
+                raise e
+            if not existing:
+                raise
+        else:
+            existing = agentcore_control_client.get_api_key_credential_provider(
+                name=TAVILY_CREDENTIAL_PROVIDER_NAME
+            )
+
+    provider_arn = existing["credentialProviderArn"]
+    current_source = existing.get("apiKeySecretSource")
+    current_secret = ((existing.get("apiKeySecretArn") or {}).get("secretArn") or "")
+    current_json_key = existing.get("apiKeySecretJsonKey") or ""
+    if (
+        current_source != "EXTERNAL"
+        or current_json_key != TAVILY_SECRET_JSON_KEY
+        or secret_arn not in current_secret
+    ):
+        logger.info("  Updating Tavily credential provider to reference tavilyapikey")
+        updated = agentcore_control_client.update_api_key_credential_provider(**kwargs)
+        provider_arn = updated.get("credentialProviderArn") or provider_arn
+    else:
+        logger.info(f"  API key credential provider already exists: {provider_arn}")
+    return provider_arn
+
+
+def _tavily_target_configuration() -> Dict:
+    return {
+        "mcp": {
+            "connector": {
+                "source": {"connectorId": TAVILY_CONNECTOR_ID},
+            }
+        }
+    }
+
+
+def _tavily_credential_configuration(provider_arn: str) -> List[Dict]:
+    return [
+        {
+            "credentialProviderType": "API_KEY",
+            "credentialProvider": {
+                "apiKeyCredentialProvider": {
+                    "providerArn": provider_arn,
+                    "credentialLocation": "HEADER",
+                    "credentialParameterName": "Authorization",
+                    "credentialPrefix": "Bearer",
+                }
+            },
+        }
+    ]
+
+
+def ensure_tavily_connection_target(gateway_id: str, provider_arn: str) -> str:
+    """Create or update the tavily-connection connector target."""
+    existing = _find_gateway_target(gateway_id, TAVILY_CONNECTION_NAME)
+    target_id = existing.get("targetId") if existing else None
+    if existing and existing.get("status") in {
+        "FAILED",
+        "UPDATE_UNSUCCESSFUL",
+        "CREATE_UNSUCCESSFUL",
+    }:
+        logger.warning(
+            f"  Gateway target '{TAVILY_CONNECTION_NAME}' is {existing.get('status')}; "
+            "deleting before recreate"
+        )
+        _delete_gateway_target(gateway_id, target_id)
+        target_id = None
+
+    target_configuration = _tavily_target_configuration()
+    credential_provider_configurations = _tavily_credential_configuration(provider_arn)
+    if not target_id:
+        logger.info(f"  Creating gateway target '{TAVILY_CONNECTION_NAME}'")
+        created = agentcore_control_client.create_gateway_target(
+            gatewayIdentifier=gateway_id,
+            name=TAVILY_CONNECTION_NAME,
+            description="Tavily connection (connector tavily, secret tavilyapikey)",
+            targetConfiguration=target_configuration,
+            credentialProviderConfigurations=credential_provider_configurations,
+        )
+        target_id = created["targetId"]
+    else:
+        logger.info(f"  Updating gateway target '{TAVILY_CONNECTION_NAME}' ({target_id})")
+        agentcore_control_client.update_gateway_target(
+            gatewayIdentifier=gateway_id,
+            targetId=target_id,
+            name=TAVILY_CONNECTION_NAME,
+            description="Tavily connection (connector tavily, secret tavilyapikey)",
+            targetConfiguration=target_configuration,
+            credentialProviderConfigurations=credential_provider_configurations,
+        )
+
+    _wait_gateway_target_ready(gateway_id, target_id)
+    try:
+        agentcore_control_client.synchronize_gateway_targets(
+            gatewayIdentifier=gateway_id,
+            targetIdList=[target_id],
+        )
+        _wait_gateway_target_ready(gateway_id, target_id)
+    except ClientError as e:
+        logger.warning(f"  synchronize_gateway_targets: {e}")
+    logger.info(f"✓ Tavily connection ready: {TAVILY_CONNECTION_NAME} ({target_id})")
+    return target_id
+
+
+def ensure_tavily_connection() -> Dict[str, str]:
+    """Create tavily-connection as a Connections connector target.
+
+    Prefer the account default gateway when the console has already created it.
+    CreateGateway cannot create `<account>-default-v1`, so otherwise this
+    installer creates `<project>-connections` and attaches the same target shape.
+    """
+    logger.info("[7.3/14] Ensuring Tavily connection")
+    secret_arn = _tavily_secret_arn()
+    provider_arn = ensure_tavily_credential_provider(secret_arn)
+
+    default_name = _default_connections_gateway_name()
+    existing_default = _find_gateway_by_name(default_name)
+    if existing_default:
+        gateway_name = default_name
+        logger.info(f"  Using Connections default gateway: {gateway_name}")
+    else:
+        gateway_name = _project_connections_gateway_name()
+        logger.info(
+            "  Default gateway "
+            f"{default_name} is reserved and is not present; "
+            f"using installer gateway {gateway_name}"
+        )
+
+    existing_gateway = _find_gateway_by_name(gateway_name)
+    if existing_gateway:
+        gateway_detail = agentcore_control_client.get_gateway(
+            gatewayIdentifier=existing_gateway["gatewayId"]
+        )
+        role_arn = gateway_detail.get("roleArn") or ""
+        if not role_arn:
+            raise RuntimeError(
+                f"Connections gateway {gateway_name} exists but has no roleArn"
+            )
+        role_name = role_arn.rsplit("/", 1)[-1]
+        _attach_connections_gateway_api_key_policy(
+            role_name, secret_arn, provider_arn, gateway_name
+        )
+    else:
+        role_arn = create_connections_gateway_role(
+            secret_arn, provider_arn, gateway_name
+        )
+    gateway_info = ensure_connections_gateway(role_arn, gateway_name)
+    target_id = ensure_tavily_connection_target(
+        gateway_info["connections_gateway_id"],
+        provider_arn,
+    )
+    gateway_info.update(
+        {
+            "tavily_connection_name": TAVILY_CONNECTION_NAME,
+            "tavily_connection_target_id": target_id,
+            "tavily_credential_provider_arn": provider_arn,
+            "tavily_secret_arn": secret_arn,
+        }
+    )
+    return gateway_info
+
+
 def create_harness_execution_role(
     knowledge_base_mcp_runtime_arn: Optional[str] = None,
     artifact_share_mcp_runtime_arn: Optional[str] = None,
     agentcore_gateway_arn: Optional[str] = None,
+    connections_gateway_arn: Optional[str] = None,
 ) -> str:
     """Create IAM execution role for Bedrock AgentCore harness."""
     logger.info("[3/9] Creating Harness execution IAM role")
@@ -2535,16 +2944,19 @@ def create_harness_execution_role(
 
     # Harness → Gateway (SigV4) → Knowledge Base MCP Runtime (SigV4).
     # remote_mcp cannot call IAM AgentCore Runtime URLs (403 without SigV4).
-    if agentcore_gateway_arn:
+    gateway_arns = [
+        arn for arn in (agentcore_gateway_arn, connections_gateway_arn) if arn
+    ]
+    if gateway_arns:
+        resources = []
+        for arn in gateway_arns:
+            resources.extend([arn, f"{arn}/*"])
         harness_execution_policy["Statement"].append(
             {
                 "Sid": "InvokeAgentCoreGateway",
                 "Effect": "Allow",
                 "Action": ["bedrock-agentcore:InvokeGateway"],
-                "Resource": [
-                    agentcore_gateway_arn,
-                    f"{agentcore_gateway_arn}/*",
-                ],
+                "Resource": resources,
             }
         )
     runtime_arns: List[str] = []
@@ -2712,8 +3124,22 @@ def ensure_harness_system_prompt(harness_id: str) -> None:
     )
 
 
+def _gateway_tool(name: str, gateway_arn: str) -> Dict:
+    return {
+        "type": "agentcore_gateway",
+        "name": name,
+        "config": {
+            "agentCoreGateway": {
+                "gatewayArn": gateway_arn,
+                "outboundAuth": {"awsIam": {}},
+            }
+        },
+    }
+
+
 def _default_harness_tools(
     agentcore_gateway_arn: Optional[str] = None,
+    connections_gateway_arn: Optional[str] = None,
 ) -> List[Dict]:
     """Default CreateHarness / UpdateHarness tools list."""
     tools: List[Dict] = [
@@ -2743,27 +3169,19 @@ def _default_harness_tools(
         },
     ]
     if agentcore_gateway_arn:
-        tools.append(
-            {
-                "type": "agentcore_gateway",
-                "name": "knowledge_base",
-                "config": {
-                    "agentCoreGateway": {
-                        "gatewayArn": agentcore_gateway_arn,
-                        "outboundAuth": {"awsIam": {}},
-                    }
-                },
-            }
-        )
+        tools.append(_gateway_tool("knowledge_base", agentcore_gateway_arn))
+    if connections_gateway_arn:
+        tools.append(_gateway_tool("connections", connections_gateway_arn))
     return tools
 
 
 def ensure_harness_tools(
     harness_id: str,
     agentcore_gateway_arn: Optional[str] = None,
+    connections_gateway_arn: Optional[str] = None,
 ) -> None:
     """Ensure Knowledge Base MCP Gateway (and defaults) are present on the harness."""
-    desired = _default_harness_tools(agentcore_gateway_arn)
+    desired = _default_harness_tools(agentcore_gateway_arn, connections_gateway_arn)
     h = agentcore_control_client.get_harness(harnessId=harness_id)["harness"]
     current = h.get("tools") or []
     current_by_name = {
@@ -2776,7 +3194,7 @@ def ensure_harness_tools(
         if not existing:
             changed = True
             break
-        if name == "knowledge_base":
+        if name in {"knowledge_base", "connections"}:
             cur_arn = (
                 ((existing.get("config") or {}).get("agentCoreGateway") or {}).get(
                     "gatewayArn"
@@ -2790,15 +3208,16 @@ def ensure_harness_tools(
             if cur_arn != new_arn or existing.get("type") != "agentcore_gateway":
                 changed = True
                 break
-    if not changed and agentcore_gateway_arn:
+    if not changed and (agentcore_gateway_arn or connections_gateway_arn):
         logger.info("  Harness tools already include agentcore gateway")
         return
-    if not agentcore_gateway_arn and not changed:
+    if not agentcore_gateway_arn and not connections_gateway_arn and not changed:
         return
 
     logger.info(
-        f"  Updating harness tools "
-        f"(agentcore gateway={'set' if agentcore_gateway_arn else 'none'})"
+        "  Updating harness tools "
+        f"(project gateway={'set' if agentcore_gateway_arn else 'none'}, "
+        f"connections gateway={'set' if connections_gateway_arn else 'none'})"
     )
     merged_by_name = dict(current_by_name)
     for tool in desired:
@@ -2914,6 +3333,7 @@ def create_or_get_harness(
     execution_role_arn: str,
     s3_files_info: Optional[Dict[str, object]] = None,
     agentcore_gateway_arn: Optional[str] = None,
+    connections_gateway_arn: Optional[str] = None,
 ) -> Dict[str, str]:
     """Create AgentCore Harness or reuse an existing one by API name."""
     logger.info("[5/6] Creating AgentCore Harness")
@@ -2925,7 +3345,7 @@ def create_or_get_harness(
     system_prompt = [{"text": BASE_SYSTEM_PROMPT}]
     environment = s3_files_vpc.build_harness_runtime_environment(s3_files_info)
     env_vars = _harness_environment_variables()
-    tools = _default_harness_tools(agentcore_gateway_arn)
+    tools = _default_harness_tools(agentcore_gateway_arn, connections_gateway_arn)
 
     existing = find_harness_by_api_name(harness_api_name)
     if existing:
@@ -3022,7 +3442,7 @@ def create_or_get_harness(
 
     ensure_harness_environment(harness_id, environment)
     ensure_harness_system_prompt(harness_id)
-    ensure_harness_tools(harness_id, agentcore_gateway_arn)
+    ensure_harness_tools(harness_id, agentcore_gateway_arn, connections_gateway_arn)
     harness_arn = wait_for_harness_ready(harness_id)
 
     return {
@@ -3071,6 +3491,7 @@ def build_config_from_deployment_state(
     s3_vectors_info: Optional[Dict[str, str]] = None,
     knowledge_base_mcp_info: Optional[Dict[str, str]] = None,
     artifact_share_mcp_info: Optional[Dict[str, str]] = None,
+    tavily_connection_info: Optional[Dict[str, str]] = None,
 ) -> Dict:
     config_data: Dict = {
         "projectName": project_name,
@@ -3194,6 +3615,19 @@ def build_config_from_deployment_state(
             config_data["agentcore_gateway_role"] = artifact_share_mcp_info[
                 "agentcore_gateway_role"
             ]
+    if tavily_connection_info:
+        for key in (
+            "connections_gateway_arn",
+            "connections_gateway_id",
+            "connections_gateway_role",
+            "connections_gateway_name",
+            "tavily_connection_name",
+            "tavily_connection_target_id",
+            "tavily_credential_provider_arn",
+            "tavily_secret_arn",
+        ):
+            if tavily_connection_info.get(key):
+                config_data[key] = tavily_connection_info[key]
     # Remove legacy Memory / old s3-sharing MCP keys on write (Memory not used)
     for legacy in (
         "agentcore_memory_role",
@@ -3236,6 +3670,7 @@ def main():
     data_source_id = None
     knowledge_base_mcp_info = None
     artifact_share_mcp_info = None
+    tavily_connection_info = None
     execution_role_arn = None
     vpc_info = None
     s3_files_info = None
@@ -3269,6 +3704,7 @@ def main():
             sharing_url=prior_sharing_url,
             gateway_info=knowledge_base_mcp_info,
         )
+        tavily_connection_info = ensure_tavily_connection()
 
         execution_role_arn = create_harness_execution_role(
             knowledge_base_mcp_runtime_arn=knowledge_base_mcp_info.get(
@@ -3281,6 +3717,9 @@ def main():
                 "agentcore_gateway_arn"
             )
             or artifact_share_mcp_info.get("agentcore_gateway_arn"),
+            connections_gateway_arn=(tavily_connection_info or {}).get(
+                "connections_gateway_arn"
+            ),
         )
         execution_role_name = f"role-harness-for-{project_name}-{region}"
 
@@ -3300,6 +3739,9 @@ def main():
             s3_files_info=s3_files_info,
             agentcore_gateway_arn=knowledge_base_mcp_info.get(
                 "agentcore_gateway_arn"
+            ),
+            connections_gateway_arn=(tavily_connection_info or {}).get(
+                "connections_gateway_arn"
             ),
         )
         cloudfront_info = create_cloudfront_distribution(s3_bucket_name)
@@ -3351,6 +3793,15 @@ def main():
             f"{(knowledge_base_mcp_info or {}).get('agentcore_gateway_arn')}"
         )
         logger.info(
+            f"  Connections Gateway: "
+            f"{(tavily_connection_info or {}).get('connections_gateway_arn')}"
+        )
+        logger.info(
+            f"  Tavily connection: "
+            f"{(tavily_connection_info or {}).get('tavily_connection_name')} "
+            f"({(tavily_connection_info or {}).get('tavily_connection_target_id')})"
+        )
+        logger.info(
             f"  Knowledge Base MCP URL: "
             f"{(knowledge_base_mcp_info or {}).get('knowledge_base_mcp_url')}"
         )
@@ -3392,6 +3843,7 @@ def main():
             s3_vectors_info=s3_vectors_info,
             knowledge_base_mcp_info=knowledge_base_mcp_info,
             artifact_share_mcp_info=artifact_share_mcp_info,
+            tavily_connection_info=tavily_connection_info,
         )
         if write_config(CONFIG_PATH, config_data):
             if deployment_success:

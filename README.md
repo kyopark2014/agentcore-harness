@@ -13,6 +13,7 @@ AgentCore의 관리형 에이전트 하네스(Managed Agent Harness)는 사전 �
 - **S3 Files**로 `/mnt/workspace` 영속 마운트 (VPC 필수)
 - **Knowledge Base MCP**: S3 Vectors KB → AgentCore Runtime(MCP) → 공유 IAM Gateway
 - **artifact-share MCP**: 세션 산출물 → CloudFront 공유 URL (동일 Gateway)
+- **Connections**: `tavily-connection` 커넥터 타깃을 만들고 Harness에 Gateway 도구로 붙입니다. 자세한 내용은 [connections.md](connections.md)를 참고하세요.
 - **Skill**: Git(Anthropic 공식) 또는 S3 URI로 런타임에 주입
 - **MCP / Browser / Code Interpreter**: UI 선택 → `tools` 배열로 전달
 - **모델**: 사이드바 선택 → `model.bedrockModelConfig`로 호출마다 override
@@ -322,6 +323,11 @@ HARNESS_MCP_CATALOG = {
         "name": "knowledge_base",
         ...
     },
+    "tavily": {  # → Connections Gateway (tavily-connection)
+        "type": "agentcore_gateway",
+        "name": "connections",
+        ...
+    },
     "browser-use": {...},
     "code interpreter": {...},
 }
@@ -461,7 +467,8 @@ response = client.invoke_harness(**invoke_kwargs)
 
 | 경로 | 역할 |
 |---|---|
-| `installer.py` | S3 · skills · S3 Vectors KB · KB + artifact-share MCP/Gateway · VPC · S3 Files · CreateHarness |
+| `installer.py` | S3 · skills · S3 Vectors KB · KB + artifact-share MCP/Gateway · Tavily connection · VPC · S3 Files · CreateHarness |
+| `connections.md` | AgentCore Connections 구조와 `tavily-connection` 설치 방식 |
 | `uninstaller.py` | 위 리소스 삭제 및 config 정리 |
 | `s3_files_vpc.py` | VPC / S3 Files / harness `environment` 빌더 |
 | `MCP/knowledge-base/` | Knowledge Base retrieve MCP (Docker → AgentCore Runtime) |
@@ -502,7 +509,9 @@ response = client.invoke_harness(**invoke_kwargs)
 
 ## 관련 문서
 
+- [connections.md](connections.md)
 - [AgentCore Harness 개요](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness.html)
+- [AgentCore Connections](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/connections.html)
 - [Harness 시작하기](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-get-started.html)
 - [Harness 모델](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-models.html)
 - [Harness 보안 / 실행 역할](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness-security.html)

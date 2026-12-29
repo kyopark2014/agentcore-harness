@@ -9,7 +9,9 @@ from typing import Dict, List, Optional
 from botocore.exceptions import ClientError
 
 SESSION_STORAGE_MOUNT_PATH = "/mnt/workspace"
-S3_FILES_SESSION_PREFIX = "agentcore-sessions/"
+# Empty prefix = entire bucket (S3 Files root "/"). Do not pass "/".
+LEGACY_S3_FILES_SESSION_PREFIX = "agentcore-sessions/"
+S3_FILES_SESSION_PREFIX = ""
 VPC_CIDR = "10.52.0.0/16"
 
 
@@ -714,6 +716,17 @@ class S3FilesVpcProvisioner:
                 }
                 if not info["file_system_id"]:
                     continue
+                listed_prefix = item.get("prefix")
+                if listed_prefix is None:
+                    try:
+                        detail = self.s3files.get_file_system(
+                            fileSystemId=info["file_system_id"]
+                        )
+                        listed_prefix = detail.get("prefix") or ""
+                    except ClientError:
+                        listed_prefix = ""
+                if (listed_prefix or "").strip().strip("/"):
+                    continue
                 if info["name"] == preferred_name:
                     return info
                 # Resolve Name tag via get when list omits tags
@@ -773,15 +786,20 @@ class S3FilesVpcProvisioner:
 
         bucket = s3_bucket_arn.removeprefix("arn:aws:s3:::")
         self._ensure_bucket_versioning(bucket)
-        resp = self.s3files.create_file_system(
-            bucket=s3_bucket_arn,
-            prefix=S3_FILES_SESSION_PREFIX,
-            roleArn=role_arn,
-            acceptBucketWarning=True,
-            tags=[{"key": "Name", "value": f"s3files-for-{self.project_name}"}],
-        )
+        create_kwargs: Dict[str, object] = {
+            "bucket": s3_bucket_arn,
+            "roleArn": role_arn,
+            "acceptBucketWarning": True,
+            "tags": [{"key": "Name", "value": f"s3files-for-{self.project_name}"}],
+        }
+        if S3_FILES_SESSION_PREFIX:
+            create_kwargs["prefix"] = S3_FILES_SESSION_PREFIX
+        resp = self.s3files.create_file_system(**create_kwargs)
         fs_id = resp["fileSystemId"]
-        self.logger.info(f"  Created S3 Files file system: {fs_id}")
+        self.logger.info(
+            f"  Created S3 Files file system: {fs_id} "
+            f"(prefix={S3_FILES_SESSION_PREFIX or '/'})"
+        )
         self._wait_status(self.s3files.get_file_system, "fileSystemId", fs_id)
         return {
             "file_system_id": fs_id,
@@ -951,6 +969,39 @@ class S3FilesVpcProvisioner:
         )
         time.sleep(wait_seconds)
 
+    def _relocate_legacy_session_prefix(self, bucket: str) -> None:
+        """Copy agentcore-sessions/{path} to {path} when the destination is missing."""
+        src_prefix = LEGACY_S3_FILES_SESSION_PREFIX
+        copied = 0
+        try:
+            paginator = self.s3.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=bucket, Prefix=src_prefix):
+                for obj in page.get("Contents") or []:
+                    src_key = obj.get("Key") or ""
+                    if not src_key.startswith(src_prefix) or src_key.endswith("/"):
+                        continue
+                    dst_key = src_key[len(src_prefix) :]
+                    if not dst_key:
+                        continue
+                    try:
+                        self.s3.head_object(Bucket=bucket, Key=dst_key)
+                        continue
+                    except ClientError:
+                        pass
+                    self.s3.copy_object(
+                        Bucket=bucket,
+                        Key=dst_key,
+                        CopySource={"Bucket": bucket, "Key": src_key},
+                    )
+                    copied += 1
+        except ClientError as e:
+            self.logger.warning(f"  legacy session prefix copy skipped: {e}")
+            return
+        if copied:
+            self.logger.info(
+                f"  Copied {copied} object(s) from {src_prefix} to bucket root"
+            )
+
     def create_s3_files_session_storage(
         self,
         vpc_info: Dict[str, object],
@@ -1019,10 +1070,13 @@ class S3FilesVpcProvisioner:
             access_point_arn,
         )
 
+        self._relocate_legacy_session_prefix(s3_bucket_name)
+
         self.logger.info("✓ S3 Files session storage ready")
         self.logger.info(f"  File system: {file_system_id}")
         self.logger.info(f"  Access point: {access_point_arn}")
         self.logger.info(f"  Mount path: {SESSION_STORAGE_MOUNT_PATH}")
+        self.logger.info(f"  Prefix: {S3_FILES_SESSION_PREFIX or '/'}")
         self.logger.info(f"  Subnets: {', '.join(private_subnets)}")
         self.logger.info(f"  Security group: {harness_sg_id}")
 

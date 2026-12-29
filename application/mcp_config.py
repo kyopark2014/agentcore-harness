@@ -31,6 +31,24 @@ def _load_app_config() -> dict:
         return {}
 
 
+def _connections_gateway_tool() -> dict | None:
+    """Build agentcore_gateway tool for the Connections default gateway."""
+    cfg = _load_app_config()
+    gateway_arn = (cfg.get("connections_gateway_arn") or "").strip()
+    if not gateway_arn:
+        return None
+    return {
+        "type": "agentcore_gateway",
+        "name": "connections",
+        "config": {
+            "agentCoreGateway": {
+                "gatewayArn": gateway_arn,
+                "outboundAuth": {"awsIam": {}},
+            }
+        },
+    }
+
+
 def _project_mcp_gateway_tool() -> dict | None:
     """Build agentcore_gateway tool for the shared project IAM Gateway.
 
@@ -81,6 +99,12 @@ HARNESS_MCP_CATALOG: dict[str, dict] = {
         # Same project Gateway as knowledge base (artifact-share Runtime target).
         "type": "agentcore_gateway",
         "name": "knowledge_base",
+        "config": {"agentCoreGateway": {"gatewayArn": ""}},
+    },
+    "tavily": {
+        # Connections gateway from config.json, target tavily-connection.
+        "type": "agentcore_gateway",
+        "name": "connections",
         "config": {"agentCoreGateway": {"gatewayArn": ""}},
     },
     "browser-use": {
@@ -166,7 +190,15 @@ def build_harness_tools(mcp_servers: list[str]) -> list[dict]:
                 tools.append(tool)
             continue
 
-        if server in _GATEWAY_MCP_LABELS:
+        if server == "tavily":
+            tool = _connections_gateway_tool()
+            if not tool:
+                logger.warning(
+                    "tavily selected but connections_gateway_arn is missing "
+                    "from config.json (re-run installer.py to create tavily-connection)"
+                )
+                continue
+        elif server in _GATEWAY_MCP_LABELS:
             if gateway_attached:
                 continue
             tool = _project_mcp_gateway_tool()
